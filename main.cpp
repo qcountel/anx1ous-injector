@@ -108,6 +108,75 @@ static Color LerpC(Color a, Color b, float t) {
                  LerpB(a.GetG(),b.GetG(),t), LerpB(a.GetB(),b.GetB(),t));
 }
 
+// ── Process helpers ───────────────────────────────────────────────────────────
+static DWORD FindProc(const wchar_t* name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{ sizeof(pe) }; DWORD pid = 0;
+    if (Process32FirstW(snap, &pe))
+        do { if (!_wcsicmp(pe.szExeFile, name)) { pid = pe.th32ProcessID; break; } }
+        while (Process32NextW(snap, &pe));
+    CloseHandle(snap); return pid;
+}
+
+// Both builds run as Minecraft.Windows.exe, so the name alone is ambiguous when a
+// modern Minecraft is also open — injecting into 1.21 would just be rejected by
+// the DLL's build check. Match on the package identity instead.
+static bool ProcessIsPackage(DWORD pid, const wchar_t* family) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+
+    UINT32 chars = 0;
+    GetPackageFamilyName(h, &chars, nullptr);          // probe for the length
+    if (!chars) { CloseHandle(h); return false; }
+
+    wchar_t* buf = (wchar_t*)malloc(chars * sizeof(wchar_t));
+    bool match = false;
+    if (buf && GetPackageFamilyName(h, &chars, buf) == ERROR_SUCCESS)
+        match = _wcsicmp(buf, family) == 0;
+
+    free(buf);
+    CloseHandle(h);
+    return match;
+}
+
+// Prefers a process whose package identity is 1.1.5, but does not insist on it:
+// GetPackageFamilyName can fail on a sandboxed process even from an elevated
+// caller, and refusing to inject in that case would be worse than injecting into
+// the only Minecraft that is running. `candidates` reports how many processes
+// carried the right image name, which separates "game never started" from
+// "found it but could not identify it".
+static DWORD FindMinecraft115Proc(int* candidates) {
+    if (candidates) *candidates = 0;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    DWORD confirmed = 0, firstSeen = 0;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"Minecraft.Windows.exe") != 0) continue;
+
+            if (candidates) ++(*candidates);
+            if (!firstSeen) firstSeen = pe.th32ProcessID;
+
+            if (ProcessIsPackage(pe.th32ProcessID, MC_FAMILY)) {
+                confirmed = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    return confirmed ? confirmed : firstSeen;
+}
+
+static bool IsProcessAlive(HANDLE hProc) {
+    return hProc && WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT;
+}
+
 // ── Shell out to PowerShell ───────────────────────────────────────────────────
 // Package queries and Add-AppxPackage have no practical Win32 equivalent that is
 // worth hand-rolling here, so the launcher drives them through PowerShell with
@@ -238,6 +307,193 @@ static bool InstallRootCert(const wchar_t* cerPath) {
     CertCloseStore(store, 0);
     CertFreeCertificateContext(ctx);
     return ok != 0;
+}
+
+// ── Launching a packaged app from an elevated process ─────────────────────────
+// Neither route below is a nicety: an elevated process cannot activate a UWP app.
+// ShellExecute on shell:AppsFolder hands the request to the desktop's Explorer,
+// which drops the arguments and just opens a default folder — the "Documents
+// window then game not found" symptom.
+
+// Ask the (unelevated) desktop Explorer to do the ShellExecute for us, so the
+// app is activated in the user's own context.
+static bool ShellExecuteViaExplorer(const wchar_t* file, const wchar_t* args) {
+    IShellWindows* windows = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&windows))))
+        return false;
+
+    VARIANT loc{};      loc.vt = VT_I4;  loc.lVal = CSIDL_DESKTOP;
+    VARIANT empty{};    empty.vt = VT_EMPTY;
+    long handle = 0;
+    IDispatch* dispatch = nullptr;
+
+    bool ok = false;
+    if (windows->FindWindowSW(&loc, &empty, SWC_DESKTOP, &handle,
+                              SWFO_NEEDDISPATCH, &dispatch) == S_OK && dispatch) {
+        IServiceProvider* provider = nullptr;
+        if (SUCCEEDED(dispatch->QueryInterface(IID_PPV_ARGS(&provider)))) {
+            IShellBrowser* browser = nullptr;
+            if (SUCCEEDED(provider->QueryService(SID_STopLevelBrowser,
+                                                 IID_PPV_ARGS(&browser)))) {
+                IShellView* view = nullptr;
+                if (SUCCEEDED(browser->QueryActiveShellView(&view))) {
+                    IDispatch* viewDispatch = nullptr;
+                    if (SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND,
+                                                     IID_PPV_ARGS(&viewDispatch)))) {
+                        IShellFolderViewDual* folder = nullptr;
+                        if (SUCCEEDED(viewDispatch->QueryInterface(IID_PPV_ARGS(&folder)))) {
+                            IDispatch* appDispatch = nullptr;
+                            if (SUCCEEDED(folder->get_Application(&appDispatch))) {
+                                IShellDispatch2* shell = nullptr;
+                                if (SUCCEEDED(appDispatch->QueryInterface(IID_PPV_ARGS(&shell)))) {
+                                    VARIANT vArgs{}, vDir{}, vShow{};
+                                    vArgs.vt = VT_BSTR;
+                                    vArgs.bstrVal = SysAllocString(args ? args : L"");
+                                    vDir.vt  = VT_EMPTY;
+                                    vShow.vt = VT_I4; vShow.lVal = SW_SHOWNORMAL;
+
+                                    BSTR bFile = SysAllocString(file);
+                                    ok = SUCCEEDED(shell->ShellExecute(bFile, vArgs, vDir,
+                                                                       empty, vShow));
+                                    SysFreeString(bFile);
+                                    VariantClear(&vArgs);
+                                    shell->Release();
+                                }
+                                appDispatch->Release();
+                            }
+                            folder->Release();
+                        }
+                        viewDispatch->Release();
+                    }
+                    view->Release();
+                }
+                browser->Release();
+            }
+            provider->Release();
+        }
+        dispatch->Release();
+    }
+
+    windows->Release();
+    return ok;
+}
+
+// Direct activation. Works when the launcher is not elevated; returns the pid so
+// the caller does not have to hunt for the process.
+static bool ActivateByAumid(const wchar_t* aumid, DWORD* outPid) {
+    IApplicationActivationManager* manager = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
+                                CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&manager))))
+        return false;
+
+    DWORD pid = 0;
+    const HRESULT hr = manager->ActivateApplication(aumid, nullptr, AO_NONE, &pid);
+    manager->Release();
+
+    if (SUCCEEDED(hr) && outPid) *outPid = pid;
+    return SUCCEEDED(hr);
+}
+
+// outPid is only filled by the direct activation path; the Explorer detour gives
+// nothing back, so the caller has to fall back to searching for the process.
+//
+// Note that the Explorer route reports whether the request was *delivered*, not
+// whether the app started — if the AUMID is wrong or the package is missing,
+// Explorer quietly opens a default folder instead. Only the direct activation
+// path can actually confirm a launch, so treat the detour as best-effort and let
+// the caller decide by watching for the process.
+static bool LaunchMinecraft115(DWORD* outPid) {
+    if (outPid) *outPid = 0;
+
+    if (ActivateByAumid(MC_AUMID, outPid))
+        return true;
+
+    // Elevated: bounce the launch through the desktop Explorer instead.
+    wchar_t target[256];
+    swprintf(target, 256, L"shell:AppsFolder\\%ls", MC_AUMID);
+    return ShellExecuteViaExplorer(L"explorer.exe", target);
+}
+
+// ── UWP ACL ───────────────────────────────────────────────────────────────────
+static bool GrantUWP(const wchar_t* path) {
+    PSID sid = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &sid)) return false;
+    EXPLICIT_ACCESS_W ea{};
+    ea.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
+    ea.grfAccessMode        = SET_ACCESS;
+    ea.grfInheritance       = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm  = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType  = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName    = (LPWSTR)sid;
+    PACL old=nullptr, fresh=nullptr; PSECURITY_DESCRIPTOR sd=nullptr;
+    DWORD e = GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, &old, nullptr, &sd);
+    if (e) { LocalFree(sid); return false; }
+    e = SetEntriesInAclW(1, &ea, old, &fresh);
+    if (e) { LocalFree(sd); LocalFree(sid); return false; }
+    e = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                               nullptr, nullptr, fresh, nullptr);
+    LocalFree(fresh); LocalFree(sd); LocalFree(sid);
+    return e == 0;
+}
+
+// ── DLL inject ────────────────────────────────────────────────────────────────
+// Reports which step failed through the status line — a bare false tells the user
+// nothing about whether the handle, the write or the loader was the problem.
+static bool InjectDLL(DWORD pid, const wchar_t* dll) {
+    size_t sz = (wcslen(dll)+1)*sizeof(wchar_t);
+
+    HANDLE h = OpenProcess(PROCESS_CREATE_THREAD|PROCESS_VM_OPERATION|
+                           PROCESS_VM_WRITE|PROCESS_VM_READ|
+                           PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        wchar_t line[96];
+        swprintf(line, 96, L"failed - OpenProcess denied (error %lu)", GetLastError());
+        SetStatus(line);
+        return false;
+    }
+
+    LPVOID rm = VirtualAllocEx(h, nullptr, sz, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
+    if (!rm) {
+        wchar_t line[96];
+        swprintf(line, 96, L"failed - VirtualAllocEx (error %lu)", GetLastError());
+        SetStatus(line);
+        CloseHandle(h);
+        return false;
+    }
+
+    if (!WriteProcessMemory(h, rm, dll, sz, nullptr)) {
+        wchar_t line[96];
+        swprintf(line, 96, L"failed - WriteProcessMemory (error %lu)", GetLastError());
+        SetStatus(line);
+        VirtualFreeEx(h, rm, 0, MEM_RELEASE); CloseHandle(h);
+        return false;
+    }
+
+    auto pLL = (LPTHREAD_START_ROUTINE)GetProcAddress(
+        GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+    HANDLE t = pLL ? CreateRemoteThread(h, nullptr, 0, pLL, rm, 0, nullptr) : nullptr;
+    if (!t) {
+        wchar_t line[96];
+        swprintf(line, 96, L"failed - CreateRemoteThread (error %lu)", GetLastError());
+        SetStatus(line);
+        VirtualFreeEx(h, rm, 0, MEM_RELEASE); CloseHandle(h);
+        return false;
+    }
+
+    WaitForSingleObject(t, 8000);
+    DWORD code = 0;
+    GetExitCodeThread(t, &code);
+    CloseHandle(t); VirtualFreeEx(h, rm, 0, MEM_RELEASE); CloseHandle(h);
+
+    // LoadLibraryW returns the module base, so zero means the DLL was rejected —
+    // most often the AppContainer ACL, occasionally a wrong-architecture build.
+    if (code == 0) {
+        SetStatus(L"failed - the game rejected the DLL (ACL or wrong build)");
+        return false;
+    }
+    return true;
 }
 
 // ── Download with progress ────────────────────────────────────────────────────
@@ -430,24 +686,116 @@ struct ComScope {
 static DWORD WINAPI PlayWorker(LPVOID) {
     ComScope com;
 
+    // 0. The client only works against 1.1.5, so make sure that is what is
+    //    installed before anything else happens.
     SetStatus(L"checking Minecraft");
-    if (HasMinecraft115()) {
-        g_isBusy = false;
-        SetStatus(L"Minecraft 1.1.5 is already installed");
-        PostMessageW(g_hWnd, WM_APP_DONE, 0, 0);
-        return 0;
+    if (!HasMinecraft115()) {
+        if (!InstallMinecraft()) {
+            g_isBusy = false;
+            PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);   // status already explains why
+            return 1;
+        }
     }
 
-    // InstallMinecraft explains its own failures through the status line.
-    if (!InstallMinecraft()) {
+    // 1. Launch 1.1.5 by its AUMID. The minecraft: protocol is owned by whatever
+    //    Store build is installed, so it would start the wrong game.
+    SetStatus(L"starting Minecraft");
+    DWORD launchedPid = 0;
+    if (!LaunchMinecraft115(&launchedPid)) {
         g_isBusy = false;
+        SetStatus(L"failed - could not start Minecraft 1.1.5");
         PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
         return 1;
     }
 
+    // 2. Wait for the game process. Launching through Explorer adds a hop, and a
+    //    cold start on a slow disk can take a while, so allow a generous window.
+    DWORD pid = launchedPid;
+    int candidates = 0;
+    for (int i = 0; i < 120 && !pid; ++i) {
+        pid = FindMinecraft115Proc(&candidates);
+        if (pid) break;
+
+        wchar_t line[64];
+        swprintf(line, 64, L"waiting for the game  %ds", i / 2);
+        SetStatus(line);
+        Sleep(500);
+    }
+    if (!pid) {
+        g_isBusy = false;
+        SetStatus(L"failed - Minecraft 1.1.5 never appeared");
+        PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+        return 1;
+    }
+
+    // Ask for no more than the launcher actually needs: a sandboxed process may
+    // refuse the full query right even to an administrator.
+    HANDLE hProc = OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        g_isBusy = false;
+        wchar_t line[96];
+        swprintf(line, 96, L"failed - cannot open the game process (error %lu)", GetLastError());
+        SetStatus(line);
+        PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+        return 1;
+    }
+
+    // 3. Download latest DLL
+    SetStatus(L"downloading dll");
+    wchar_t dllUrl[512] = {};
+    FetchLatestDllUrl(dllUrl, 512);
+
+    wchar_t dllPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, dllPath);
+    wcscat_s(dllPath, MAX_PATH, L"anx1ous.dll");
+
+    if (!Download(dllUrl, dllPath, L"downloading dll")) {
+        CloseHandle(hProc);
+        g_isBusy = false;
+        SetStatus(L"failed - could not download anx1ous.dll");
+        PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+        return 1;
+    }
+    if (!IsProcessAlive(hProc)) {
+        CloseHandle(hProc);
+        g_isBusy = false;
+        SetStatus(L"failed - the game closed during the download");
+        PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+        return 1;
+    }
+
+    // 4. Give the game a moment to finish starting before touching it.
+    for (int i = 0; i < 6; ++i) {
+        if (!IsProcessAlive(hProc)) {
+            CloseHandle(hProc);
+            g_isBusy = false;
+            SetStatus(L"failed - the game closed before injection");
+            PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+            return 1;
+        }
+        Sleep(500);
+    }
+
+    // 5. Grant UWP ACL. Without this the AppContainer cannot even read the file,
+    //    so LoadLibraryW inside the game would fail with nothing to explain it.
+    SetStatus(L"granting access");
+    if (!GrantUWP(dllPath)) {
+        CloseHandle(hProc);
+        g_isBusy = false;
+        SetStatus(L"failed - could not grant the game access to the DLL");
+        PostMessageW(g_hWnd, WM_APP_DONE, 2, 0);
+        return 1;
+    }
+
+    SetStatus(L"injecting");
+
+    // 6. Inject — InjectDLL sets its own status when something goes wrong.
+    const bool injected = InjectDLL(pid, dllPath);
+
+    CloseHandle(hProc);
     g_isBusy = false;
-    SetStatus(L"installed - Minecraft 1.1.5 is ready");
-    PostMessageW(g_hWnd, WM_APP_DONE, 0, 0);
+    if (injected) SetStatus(L"injected - press F12 in game");
+    PostMessageW(g_hWnd, WM_APP_DONE, injected ? 0 : 2, 0);
     return 0;
 }
 
@@ -545,7 +893,7 @@ static void RenderLauncher(HDC hdcTarget, RECT rcClient) {
         } else {
             Color txtC = LerpC(Color(255, 170, 170, 176), Color(255, 240, 240, 244), g_animPlay);
             SolidBrush btnTxt(txtC);
-            g.DrawString(L"I N S T A L L", -1, &fBtn,
+            g.DrawString(L"P L A Y", -1, &fBtn,
                 RectF(bx, by, bw, bh), &sfC, &btnTxt);
         }
     }
